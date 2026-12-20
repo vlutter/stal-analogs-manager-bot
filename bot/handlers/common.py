@@ -121,4 +121,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def log_incoming_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.callback_query is not None:
+        logger.getChild("callback").info("Получено обновление Telegram")
+        return
     logger.info("Получено обновление Telegram | update_id=%s", update.update_id)

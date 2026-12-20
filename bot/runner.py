@@ -19,7 +19,7 @@ class BotRunner:
             logger.info("Telegram bot disabled: TELEGRAM_BOT_TOKEN is empty.")
             return
 
-        from bot.application import build_application
+        from bot.application import POLLING_UPDATES, build_application
 
         self.application = build_application()
         await self.application.initialize()
@@ -27,7 +27,7 @@ class BotRunner:
         if self.application.updater is None:
             logger.warning("Telegram bot updater is not available. Polling was not started.")
             return
-        await self.application.updater.start_polling()
+        await self.application.updater.start_polling(allowed_updates=POLLING_UPDATES)
         logger.info("Telegram bot polling started.")
 
     async def stop(self) -> None:

@@ -7,10 +7,12 @@
 1. [bot.py](../bot.py) создаёт модуль `bot` с путём пакета и через `runpy.run_path` вызывает `main` из [bot/main.py](../bot/main.py). Это совместимый вход при совпадении имени файла и пакета. Его же использует [Dockerfile](../Dockerfile).
 2. При импорте [config.py](../config.py) создаётся `settings = BotSettings()`. Поэтому даже импорт приложения для проверки зависит от параметров среды. В [README](../README.md) перечислены имена переменных и значения по умолчанию.
 3. `main` вызывает [setup_logging](../bot/logging_setup.py), затем [build_application](../bot/application.py). Builder получает токен Telegram, таймауты, хуки старта и остановки. В `application.bot_data["api_client"]` создаётся один [ApiClient](../api_client.py) на приложение. Зарегистрированы обработчики обновлений и ошибок.
-4. `run_polling(close_loop=False)` запускает long polling Telegram. В [post_init](../bot/handlers/common.py) публикуются команды (`set_my_commands`) и меню (`set_chat_menu_button`), проверяется количество разрешённых пользователей и вызывается `api.health()`. Ошибка `ApiError` от этой пробы даёт предупреждение и позволяет продолжить запуск. Ошибки установки меню этот блок не перехватывает.
+4. `run_polling(close_loop=False, allowed_updates=POLLING_UPDATES)` запускает long polling Telegram. В [post_init](../bot/handlers/common.py) публикуются команды (`set_my_commands`) и меню (`set_chat_menu_button`), проверяется количество разрешённых пользователей и вызывается `api.health()`. Ошибка `ApiError` от этой пробы даёт предупреждение и позволяет продолжить запуск. Ошибки установки меню этот блок не перехватывает.
 5. При штатной остановке `post_shutdown` вызывает `ApiClient.aclose()`. [BotRunner.start/stop](../bot/runner.py) позволяет управлять приложением вручную через `initialize`, `start`, `updater.start_polling` и обратную последовательность. При пустом токене этот путь отключён. Обычный `main` такой проверки не делает. См. [различия хуков](technical-debt.md).
 
-В проекте нет своего webhook, очереди задач, файлового кеша, БД или миграций. Локальное состояние `ConversationHandler` живёт в памяти. После перезапуска процесс ждёт входную команду, даже если у пользователя ещё активна сессия на сервере.
+Оба способа запуска передают [POLLING_UPDATES](../bot/application.py) в [getUpdates](https://core.telegram.org/bots/api#getupdates). Бот запрашивает `message` для команд, текста и вложений и `callback_query` для кнопок справки и предпросмотра. Без параметра `allowed_updates` Telegram сохраняет предыдущий фильтр.
+
+В проекте нет своего webhook, очереди задач, файлового кеша, БД или миграций. Локальное состояние `ConversationHandler` живёт в памяти. После перезапуска для ввода и справки требуется входная команда. Кнопки решения обрабатываются отдельно от диалога.
 
 ## Что бот знает о storage
 
