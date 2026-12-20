@@ -31,7 +31,7 @@ from bot.constants import (
 
 )
 
-from bot.handlers.agent_command import menu_agent_command
+from bot.handlers.agent_command import decision_callback, menu_agent_command
 
 from bot.handlers.common import (
 
@@ -168,6 +168,9 @@ def build_application() -> Application:
     # Группа -1: логируем апдейты до обработки ConversationHandler.
     application.add_handler(MessageHandler(filters.ALL, log_incoming_update), group=-1)
 
+    application.add_handler(CallbackQueryHandler(
+        decision_callback, pattern=r"^change:(yes|no):[0-9a-f]{32}$", block=False
+    ))
     application.add_handler(conv)
 
     application.add_error_handler(error_handler)

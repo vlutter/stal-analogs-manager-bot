@@ -6,7 +6,7 @@ import logging
 from typing import TypeVar
 
 from telegram import Message
-from telegram.error import NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 
 from config import settings
 
@@ -36,6 +36,8 @@ async def telegram_call_with_retry(
                 attempts,
                 wait_seconds,
             )
+        except BadRequest:
+            raise
         except (TimedOut, NetworkError) as exc:
             wait_seconds = delay_seconds * attempt
             logger.warning(

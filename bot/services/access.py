@@ -28,15 +28,17 @@ async def enforce_whitelist(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if is_user_allowed(user.id if user else None):
         return
 
-    logger.warning(
-        "Доступ запрещён | user_id=%s username=%s",
-        user.id if user else None,
-        user.username if user else None,
-    )
-
-    if update.callback_query:
-        await update.callback_query.answer(ACCESS_DENIED_TEXT, show_alert=True)
-    elif update.message:
-        await update.message.reply_text(ACCESS_DENIED_TEXT)
-
+    logger.warning("Доступ запрещён")
+    try:
+        if update.callback_query:
+            await update.callback_query.answer(ACCESS_DENIED_TEXT, show_alert=True)
+        elif update.message:
+            await update.message.reply_text(ACCESS_DENIED_TEXT)
+    except Exception:
+        logger.warning("Не удалось доставить отказ в доступе")
     raise ApplicationHandlerStop()
+
+
+def dialogue_id(update: Update) -> str:
+    """Контекст одного участника в одном чате, в том числе для callback."""
+    return f"tg:{update.effective_chat.id}:{update.effective_user.id}"

@@ -7,7 +7,8 @@ from telegram.ext import ContextTypes
 
 from api_client import ApiError
 from bot.constants import STATE_MENU
-from bot.handlers.ingest import format_ingest_preview, show_ingest_preview
+from bot.handlers.ingest import show_preview
+from bot.services.access import dialogue_id
 from bot.services.context import get_api
 from bot.services.errors import reply_api_error
 from bot.services.telegram_markup import send_formatted_reply
@@ -64,38 +65,34 @@ async def process_agent_command_in_background(
         )
         return
 
-    await send_agent_command_result(message, context, result, attached_file)
+    await send_agent_command_result(message, result)
 
 
-async def send_agent_command_result(
-    message: Message,
-    context: ContextTypes.DEFAULT_TYPE,
-    result: dict,
-    attached_file: tuple[str, bytes] | None,
-) -> None:
-    """Отправляет пользователю результат agent-команды."""
-    if result.get("tool_name") in {"ingest_file", "deep_extraction_file", "refine_ingest_items"}:
-        ingest_result = result.get("result") or {}
-        if ingest_result.get("status") == "no_active_preview":
-            await send_formatted_reply(message, format_agent_command_response(result))
-            return
-        if result.get("tool_name") == "deep_extraction_file":
-            llm_items = ingest_result.get("items") or []
-            filename = ingest_result.get("source_filename") or (attached_file[0] if attached_file else "uploaded.file")
-        else:
-            llm_items = ingest_result.get("llm_items") or []
-            filename = ingest_result.get("filename") or (attached_file[0] if attached_file else "uploaded.file")
-        if not llm_items:
-            await send_formatted_reply(
-                message,
-                format_ingest_preview(filename, llm_items),
-            )
-            return
-
-        await show_ingest_preview(message, filename, llm_items)
+async def send_agent_command_result(message: Message, result: dict) -> None:
+    payload = result.get("result") or {}
+    if payload.get("preview_id") and payload.get("changes"):
+        await show_preview(message, payload)
         return
+    text = format_agent_command_response(result)
+    for pos in range(0, len(text), 2000):
+        await send_formatted_reply(message, text[pos:pos + 2000])
 
-    await send_formatted_reply(message, format_agent_command_response(result))
+
+async def decision_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    _, action, preview_id = query.data.split(":")
+    try:
+        result = await get_api(context).decide(dialogue_id(update), preview_id, action == "yes")
+    except ApiError as exc:
+        await reply_api_error(query.message, exc)
+        return
+    if result["status"] == "applied":
+        text = f"Изменения применены. Связок: {result['total']}."
+    else:
+        text = "Изменения отменены."
+    await safe_reply_text(query.message, text)
+    await query.edit_message_reply_markup(reply_markup=None)
 
 
 async def menu_agent_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -124,7 +121,7 @@ async def menu_agent_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await safe_reply_text(message, "Думаю...")
     context.application.create_task(
         process_agent_command_in_background(
-            message, context, command_text, attached_file, user_id=str(user.id),
+            message, context, command_text, attached_file, user_id=dialogue_id(update),
         ),
         update=update,
     )

@@ -69,25 +69,15 @@ class ApiClient:
         except httpx.HTTPError as exc:
             elapsed_ms = (perf_counter() - started) * 1000
             logger.exception("API ошибка соединения <- %s %s | %.1f ms | %s", method, url, elapsed_ms, exc)
-            raise ApiError(f"Не удалось подключиться к API: {exc}") from exc
+            raise ApiError("Нет ответа API. Проверьте результат перед повтором.") from exc
 
         elapsed_ms = (perf_counter() - started) * 1000
         logger.info("API ответ <- %s %s | status=%s | %.1f ms", method, url, response.status_code, elapsed_ms)
         if response.status_code >= 400:
-            detail = None
-            try:
-                body = response.json()
-                detail = body.get("detail")
-            except ValueError:
-                detail = response.text
-            logger.warning(
-                "API вернуло ошибку <- %s %s | status=%s | detail=%s",
-                method,
-                url,
-                response.status_code,
-                detail,
-            )
-            raise ApiError(f"API вернуло ошибку {response.status_code}: {detail or 'unknown error'}")
+            logger.warning("API error: %s %s", path, response.status_code)
+            if response.status_code == 409:
+                raise ApiError("Данные изменились или предпросмотр недоступен в этом диалоге. Запросите новый.")
+            raise ApiError(f"Ошибка API {response.status_code}. Проверьте результат перед повтором.")
 
         if response.headers.get("content-type", "").startswith("application/json"):
             return response.json()
@@ -103,6 +93,10 @@ class ApiClient:
         filename: str | None = None,
         file_bytes: bytes | None = None,
     ) -> dict[str, Any]:
+        # A previous server could execute a free-text command immediately.
+        health = await self.health()
+        if not isinstance(health, dict) or health.get("command_contract") != 2:
+            raise ApiError("Нужна совместимая версия API с подтверждением изменений.")
         files = {"file": (filename or "uploaded.file", file_bytes)} if file_bytes is not None else None
         return await self._request(
             "POST",
@@ -117,4 +111,11 @@ class ApiClient:
             "POST",
             "/agent/session/reset",
             data={"user_id": user_id},
+        )
+
+    async def decide(self, user_id: str, preview_id: str, apply: bool) -> dict[str, Any]:
+        return await self._request(
+            "POST", "/agent/decision",
+            json={"user_id": user_id, "preview_id": preview_id, "apply": apply},
+            timeout_seconds=self.long_timeout_seconds,
         )

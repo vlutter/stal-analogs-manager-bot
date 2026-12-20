@@ -1,115 +1,77 @@
+"""Полный состав изменений перед подтверждением."""
 from __future__ import annotations
 
+import asyncio
 from io import BytesIO
-from pathlib import Path
-import re
 
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 
-from bot.services.telegram_markup import send_formatted_reply
-from bot.services.telegram_retry import safe_reply_document
-
-INGEST_PREVIEW_LIMIT = 20
-
-
-def _format_list(values: list[str], limit: int = 8) -> str:
-    if not values:
-        return "нет"
-    preview = ", ".join(values[:limit])
-    if len(values) > limit:
-        preview += f" ... и еще {len(values) - limit}"
-    return preview
+from bot.keyboards import decision_keyboard
+from bot.services.telegram_retry import safe_reply_document, safe_reply_text
 
 
-def _xlsx_preview_filename(filename: str) -> str:
-    stem = Path(filename).stem or "ingest"
-    safe_stem = re.sub(r"[^0-9A-Za-zА-Яа-я_-]+", "_", stem).strip("_") or "ingest"
-    return f"{safe_stem[:80]}_preview.xlsx"
+def _rows(changes: list[dict], field: str):
+    for change in changes:
+        for key, label in (("before", "Было"), ("after", "Станет")):
+            state = change[key]
+            values = state[field] if state is not None else []
+            yield [change["stal_code"], label, "нет записи" if state is None else "есть", *values]
 
 
-def _append_stal_sheet(
-    sheet,
-    items: list[dict],
-    field: str,
-    column_prefix: str,
-) -> None:
-    max_values = max((len(item.get(field) or []) for item in items), default=0)
-    sheet.append(["stal_code", *[f"{column_prefix}_{index}" for index in range(1, max_values + 1)]])
-
-    for item in items:
-        values = item.get(field) or []
-        sheet.append([item.get("stal_code") or "", *map(str, values)])
-
-
-def build_ingest_preview_xlsx(items: list[dict]) -> bytes:
-    """Готовит XLSX с полным списком извлеченных аналогов и моделей техники."""
-    workbook = Workbook()
-    aliases_sheet = workbook.active
-    aliases_sheet.title = "Аналоги"
-    _append_stal_sheet(aliases_sheet, items, "aliases", "alias")
-
-    models_sheet = workbook.create_sheet("Модели техники")
-    _append_stal_sheet(models_sheet, items, "models", "model")
-
+def build_ingest_preview_xlsx(changes: list[dict]) -> bytes:
+    book = Workbook(write_only=True)
+    for field, title in (("aliases", "Аналоги"), ("models", "Модели техники")):
+        sheet = book.create_sheet(title)
+        width = max(len(row) for row in _rows(changes, field))
+        if width > 16384:
+            raise ValueError("Слишком много столбцов для XLSX")
+        sheet.append(["STAL", "Состояние", "Запись", *[f"Значение {i}" for i in range(1, width - 2)]])
+        for row in _rows(changes, field):
+            cells = []
+            for value in row:
+                if len(value) > 32767:
+                    raise ValueError("Слишком длинное значение для XLSX")
+                cell = WriteOnlyCell(sheet, value=value)
+                cell.data_type = "s"
+                cells.append(cell)
+            sheet.append(cells)
     output = BytesIO()
-    workbook.save(output)
+    book.save(output)
     return output.getvalue()
 
 
-def _count_with_field(items: list[dict], field: str) -> int:
-    return sum(1 for item in items if item.get(field))
+def _describe(state: dict | None) -> str:
+    if state is None:
+        return "запись отсутствует"
+    aliases = ", ".join(state["aliases"]) or "—"
+    models = ", ".join(state["models"]) or "—"
+    return f"аналоги [{aliases}], модели [{models}]"
 
 
-def _batch_has_models(items: list[dict]) -> bool:
-    return any(item.get("models") for item in items)
-
-
-def format_ingest_preview(filename: str, items: list[dict], limit: int = INGEST_PREVIEW_LIMIT) -> str:
-    """Формирует текст предпросмотра извлеченных соответствий."""
-    lines = [
-        "Проверьте извлеченные данные перед сохранением.",
-        f"Файл: {filename}",
-    ]
-
-    if not items:
-        lines.append("Извлечено: 0")
-        lines.append("")
-        lines.append("Связки STAL-артикулов и моделей техники не найдены.")
-        return "\n".join(lines)
-
-    with_aliases = _count_with_field(items, "aliases")
-    with_models = _count_with_field(items, "models")
-    summary = f"Извлечено: {len(items)} записей (с аналогами: {with_aliases}, с моделями: {with_models})"
-    lines.append(summary)
-
-    show_models = _batch_has_models(items)
-    lines.append("")
-    lines.append("Данные к применению:")
-    for index, item in enumerate(items[:limit], start=1):
-        stal_code = item.get("stal_code") or "не указан"
-        aliases = item.get("aliases") or []
-        lines.append(f"{index}. {stal_code}")
-        lines.append(f"   аналоги: {_format_list(aliases)}")
-        if show_models:
-            models = item.get("models") or []
-            lines.append(f"   модели: {_format_list(models)}")
-
-    if len(items) > limit:
-        lines.append("")
-        lines.append(f"Показаны первые {limit} из {len(items)} записей.")
-
-    lines.append("")
-    lines.append('Ответьте текстом: «применить», «отменить» или опишите правку.')
-    return "\n".join(lines)
-
-
-async def show_ingest_preview(message, filename: str, items: list[dict]) -> None:
-    await send_formatted_reply(message, format_ingest_preview(filename, items))
-    if len(items) > INGEST_PREVIEW_LIMIT:
-        xlsx_file = BytesIO(build_ingest_preview_xlsx(items))
-        await safe_reply_document(
-            message,
-            document=xlsx_file,
-            filename=_xlsx_preview_filename(filename),
-            caption="Полный список: лист «Аналоги» и «Модели техники».",
+async def show_preview(message, result: dict) -> None:
+    changes = result["changes"]
+    source = result.get("source_filename")
+    title = f"Изменится связок: {len(changes)}"
+    if source and source != "agent-command":
+        title += f"\nФайл: {source}"
+    question = "Применить эти изменения?"
+    lines = [title]
+    for change in changes[:20]:
+        lines.append(
+            f"{change['stal_code']}\nБыло: {_describe(change['before'])}"
+            f"\nСтанет: {_describe(change['after'])}"
         )
+    text = "\n\n".join([*lines, question])
+    keyboard = decision_keyboard(result["preview_id"])
+    if len(changes) > 20 or len(text) > 2000:
+        data = await asyncio.to_thread(build_ingest_preview_xlsx, changes)
+        sent = await safe_reply_document(
+            message, document=BytesIO(data), filename="changes.xlsx",
+            caption=f"{title[:300]}\nПроверьте «Было» и «Станет» на обоих листах. {question}",
+            reply_markup=keyboard,
+        )
+        if sent is None:
+            await safe_reply_text(message, "Не удалось отправить список. Запросите предпросмотр заново.")
+        return
+    await safe_reply_text(message, text, reply_markup=keyboard)

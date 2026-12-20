@@ -117,43 +117,8 @@ async def post_shutdown(application: Application) -> None:
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Логирует необработанные ошибки обработчиков Telegram."""
-    logger.exception(
-        "Unhandled Telegram update error | update=%s", update, exc_info=context.error
-    )
+    logger.error("Ошибка обработчика Telegram: %s", type(context.error).__name__)
 
 
-async def log_incoming_update(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-    """Логирует входящие апдейты и сообщения для отладки."""
-    if update.message:
-        user = update.effective_user
-        chat = update.effective_chat
-        text = update.message.text
-
-        if text:
-            text_preview = text if len(text) <= 300 else f"{text[:300]}..."
-            logger.info(
-                "Входящее сообщение | user_id=%s chat_id=%s text=%r",
-                user.id if user else None,
-                chat.id if chat else None,
-                text_preview,
-            )
-        elif update.message.document:
-            logger.info(
-                "Входящий файл | user_id=%s chat_id=%s file=%s",
-                user.id if user else None,
-                chat.id if chat else None,
-                update.message.document.file_name,
-            )
-        else:
-            logger.info(
-                "Входящее не-текстовое сообщение | user_id=%s chat_id=%s",
-                user.id if user else None,
-                chat.id if chat else None,
-            )
-
-        return
-
-    update_id = getattr(update, "update_id", None)
-    logger.info("Входящий апдейт без message | update_id=%s", update_id)
+async def log_incoming_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.info("Получено обновление Telegram | update_id=%s", update.update_id)

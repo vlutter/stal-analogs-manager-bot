@@ -2,14 +2,14 @@
 
 Схема такая же, как у `stal-analogs-storage`:
 
-1. GitHub Actions собирает Docker image.
+1. GitHub Actions запускает pytest, затем собирает Docker image.
 2. Image публикуется в GitHub Container Registry: `ghcr.io/<owner>/<repo>`.
 3. Workflow подключается к серверу по SSH.
-4. На сервере запускается `docker compose pull && docker compose up -d`.
+4. Скрипт [workflow](.github/workflows/deploy.yml) записывает на сервере `docker-compose.yml` из встроенного блока. Затем передаёт `APP_IMAGE` с тегом коммита в `docker compose pull` и `docker compose up -d --remove-orphans`, после чего вызывает `docker image prune -f`. Изменения [локального Compose](docker-compose.yml) сами не попадут в этот блок.
 
-Секреты бота (`TELEGRAM_BOT_TOKEN`, `API_TOKEN`) хранятся только на сервере в `.env`.
+Для деплоя разместите `TELEGRAM_BOT_TOKEN` и `API_TOKEN` в серверном `.env`. Workflow не заполняет эти поля.
 
-Список разрешённых пользователей (`TELEGRAM_ALLOWED_USER_IDS`) задаётся в GitHub Secret и при каждом деплое автоматически записывается в `.env` на сервере. Бот отклоняет все запросы от Telegram-пользователей, чей numeric `user_id` не входит в этот список.
+Список разрешённых пользователей (`TELEGRAM_ALLOWED_USER_IDS`) задаётся в GitHub Secret и при каждом деплое автоматически записывается в `.env` на сервере. Проверка использует числовой Telegram ID. При проверке отказов учитывайте [риск сбоя уведомления](docs/technical-debt.md#высокий).
 
 ## 1. Подготовить сервер
 
@@ -63,12 +63,12 @@ cd /home/deploy/stal-analogs-manager-bot
 nano .env
 ```
 
-Минимальный пример:
+Минимальный пример для заполнения. Задайте оба токена в защищённом окружении до запуска.
 
 ```env
-TELEGRAM_BOT_TOKEN=your_telegram_bot_token_here
+TELEGRAM_BOT_TOKEN=
 TELEGRAM_ALLOWED_USER_IDS=123456789,987654321
-API_TOKEN=replace-with-the-same-token-as-storage-api
+API_TOKEN=
 API_BASE_URL=http://stal-analogs-storage-api:8000
 REQUEST_TIMEOUT_SECONDS=30
 LONG_REQUEST_TIMEOUT_SECONDS=300
@@ -76,11 +76,11 @@ LONG_REQUEST_TIMEOUT_SECONDS=300
 
 `TELEGRAM_ALLOWED_USER_IDS` в `.env` на сервере можно не заполнять вручную: при деплое workflow перезапишет это значение из GitHub Secret. Для локального запуска укажите список в `.env` сами (см. `.env.example`).
 
-Чтобы узнать numeric `user_id` пользователя Telegram, попросите его написать боту [@userinfobot](https://t.me/userinfobot) или [@getmyid_bot](https://t.me/getmyid_bot) — в ответ придёт числовой идентификатор вида `123456789`.
+Используйте проверенный числовой Telegram ID. [Обработчик](bot/services/access.py) не выводит ID и имя пользователя при отказе.
 
 Важно: бот подключается к API через docker-сеть `stal-analogs-storage` (см. `docker-compose.yml`). Сначала должен быть запущен `stal-analogs-storage` — он создаёт сеть. URL `http://stal-analogs-storage-api:8000` — это `container_name` API-контейнера, порт на хосте (`APP_HOST=127.0.0.1`) для бота не нужен.
 
-Бот ничего сам не хранит: контекст диалога (сессии, история, прикреплённые файлы) живёт на стороне `stal-analogs-storage` (SQLite + MinIO). Бот лишь передаёт `user_id` пользователя в API и поддерживает команду `/new` для сброса контекста. Команда регистрируется автоматически на старте бота через `set_my_commands`, никаких дополнительных шагов на сервере не требуется.
+Для работы нужен сервер с `command_contract=2`. Сначала обновите storage. Сессии, планы и файлы находятся на стороне API. В боте состояние меню живёт в памяти. Логи в `bot_logs` конфиденциальны. Проверьте защиту старых журналов.
 
 ## 3. Настроить GitHub Secrets
 
@@ -89,7 +89,7 @@ LONG_REQUEST_TIMEOUT_SECONDS=300
 ```text
 SSH_HOST=YOUR_SERVER_IP
 SSH_USER=deploy
-SSH_KEY=<private ssh key>
+SSH_KEY=
 SSH_PORT=22
 DEPLOY_PATH=/home/deploy/stal-analogs-manager-bot
 TELEGRAM_ALLOWED_USER_IDS=123456789,987654321
@@ -121,10 +121,10 @@ docker compose logs -f bot
 docker compose exec bot python -c "import os, urllib.request; req=urllib.request.Request(os.environ['API_BASE_URL'].rstrip('/') + '/health', headers={'Authorization': 'Bearer ' + os.environ['API_TOKEN']}); print(urllib.request.urlopen(req, timeout=5).read().decode())"
 ```
 
-Ожидаемый результат от API:
+Пример ответа API с версией по умолчанию. Маршрут `/health` открыт, поэтому успешный ответ не подтверждает правильность `API_TOKEN` или работу polling.
 
 ```json
-{ "status": "ok", "version": "0.1.0" }
+{ "status": "ok", "version": "0.1.0", "command_contract": 2 }
 ```
 
 Также убедитесь, что в Telegram у бота появилась команда `/new` (рядом со `/start` и `/help`). Если меню команд не обновилось, перезапустите бота:
@@ -133,20 +133,20 @@ docker compose exec bot python -c "import os, urllib.request; req=urllib.request
 docker compose restart bot
 ```
 
-Быстрый smoke-тест контекста: напишите боту что-то, потом отправьте `/new` — он должен ответить «Начат новый диалог. Прошлый контекст очищен.» После этого следующий запрос не должен ссылаться на предыдущий.
+Для проверки контекста с тестовой учётной записью отправьте `/start`, задайте вопрос без изменения данных и дождитесь ответа. После `/new` ожидается «Начат новый диалог. Прошлый контекст очищен.» Следующий запрос не должен ссылаться на предыдущий.
 
-Проверка whitelist: пользователь из списка должен получать обычные ответы бота; пользователь вне списка — сообщение «У вас нет доступа к этому боту...». В логах для отказа будет строка `Доступ запрещён | user_id=...`.
+Проверка whitelist: пользователь из списка должен получать обычные ответы бота; пользователь вне списка — сообщение «У вас нет доступа к этому боту...». В журнале отказ отмечен без имени пользователя.
 
-## 5. Полезные команды
+## 5. Диагностика и ручной перезапуск
 
 ```bash
 cd /home/deploy/stal-analogs-manager-bot
 docker compose ps
 docker compose logs -f bot
 docker compose restart bot
-docker compose pull && docker compose up -d
-docker image prune -f
 ```
+
+При ручном обновлении сначала убедитесь, что `APP_IMAGE` указывает на нужный образ GHCR. Workflow передаёт эту переменную на время выполнения команд, а Compose по умолчанию использует локальный тег. Не запускайте очистку образов для диагностики.
 
 ## 6. Локальная проверка Docker
 
@@ -158,4 +158,4 @@ docker compose up -d
 docker compose logs -f bot
 ```
 
-Перед локальным запуском через compose создайте `.env` по примеру из `.env.example`. Сначала поднимите `stal-analogs-storage` (`docker compose up -d`), затем бота. Если backend запущен на хосте без Docker, используйте `API_BASE_URL=http://host.docker.internal:8000` и добавьте в compose `extra_hosts: ["host.docker.internal:host-gateway"]`.
+Перед локальным запуском через Compose подготовьте `.env` по [.env.example](.env.example) с отдельным тестовым токеном. Сначала поднимите `stal-analogs-storage` (`docker compose up -d`), затем бота. Если API запущен на хосте без Docker, всё равно понадобится внешняя сеть `stal-analogs-storage`. Вариант с `API_BASE_URL=http://host.docker.internal:8000` требует доступности хоста по этому имени и порту из контейнера. Запуск самого бота на хосте описан в [README](README.md).
