@@ -14,8 +14,10 @@ def test_staging_isolation(tmp_path):
     root = Path(__file__).resolve().parents[1]
     shutil.copy(root / "compose.staging.yml", tmp_path)
     (tmp_path / ".env").write_text("API_TOKEN=production\nAPP_IMAGE=production\n")
+    staging_env = tmp_path / ".env.staging.test"
+    staging_env.write_text("STAGING_TELEGRAM_BOT_TOKEN=test\nSTAGING_TELEGRAM_ALLOWED_USER_IDS=42\n")
     command = [
-        "docker", "compose", "--env-file", ".env", "-f", "compose.staging.yml",
+        "docker", "compose", "--env-file", staging_env.name, "-f", "compose.staging.yml",
         "config", "--format", "json",
     ]
     env = {
@@ -24,14 +26,19 @@ def test_staging_isolation(tmp_path):
     }
     env.update(
         STAGING_IMAGE="example/test:staging",
-        STAGING_TELEGRAM_BOT_TOKEN="test",
-        STAGING_TELEGRAM_ALLOWED_USER_IDS="42",
+        TELEGRAM_ALLOWED_USER_IDS="999",
     )
     missing = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True)
     assert missing.returncode != 0
     assert b"STAGING_API_TOKEN" in missing.stderr
 
-    env["STAGING_API_TOKEN"] = "test-token"
+    staging_env.write_text("STAGING_TELEGRAM_BOT_TOKEN=test\nSTAGING_API_TOKEN=test-token\n")
+    missing = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True)
+    assert missing.returncode != 0
+    assert b"Missing tester IDs" in missing.stderr
+
+    with staging_env.open("a") as stream:
+        stream.write("STAGING_TELEGRAM_ALLOWED_USER_IDS=42,73\n")
     config = json.loads(subprocess.check_output(command, cwd=tmp_path, env=env))
     assert config["name"] == "stal-staging-bot"
     network = config["networks"]["staging"]
@@ -46,4 +53,4 @@ def test_staging_isolation(tmp_path):
     assert app["image"] == env["STAGING_IMAGE"]
     assert app["environment"]["API_TOKEN"] == "test-token"
     assert app["environment"]["API_BASE_URL"] == "http://api:8000"
-    assert app["environment"]["TELEGRAM_ALLOWED_USER_IDS"] == "42"
+    assert app["environment"]["TELEGRAM_ALLOWED_USER_IDS"] == "42,73"

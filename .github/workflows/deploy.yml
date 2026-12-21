@@ -94,10 +94,19 @@ jobs:
         id: target
         env:
           HOST_FINGERPRINT: ${{ secrets.STAGING_SSH_FINGERPRINT }}
+          STAGING_TELEGRAM_ALLOWED_USER_IDS: ${{ vars.STAGING_TELEGRAM_ALLOWED_USER_IDS }}
         run: |
           set -eu
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$HOST_FINGERPRINT"
+          ids_pattern='^ *[1-9][0-9]* *(, *[1-9][0-9]* *)*$'
+          if [[ ! "$STAGING_TELEGRAM_ALLOWED_USER_IDS" =~ $ids_pattern ]]; then
+            echo "::error::Set STAGING_TELEGRAM_ALLOWED_USER_IDS in the staging environment to comma-separated positive integers."
+            exit 1
+          fi
+          ids=${STAGING_TELEGRAM_ALLOWED_USER_IDS// /}
+          echo "::add-mask::$ids"
+          echo "tester_ids=$ids" >> "$GITHUB_OUTPUT"
           echo "compose=$(base64 -w0 compose.staging.yml)" >> "$GITHUB_OUTPUT"
 
       - name: Deploy staging bot
@@ -105,6 +114,7 @@ jobs:
         env:
           STAGING_IMAGE: ${{ needs.docker.outputs.staging_image }}
           STAGING_COMPOSE: ${{ steps.target.outputs.compose }}
+          STAGING_TELEGRAM_ALLOWED_USER_IDS: ${{ steps.target.outputs.tester_ids }}
           GHCR_TOKEN: ${{ github.token }}
           GHCR_USER: ${{ github.actor }}
         with:
@@ -113,7 +123,7 @@ jobs:
           key: ${{ secrets.STAGING_SSH_KEY }}
           port: ${{ secrets.STAGING_SSH_PORT || '22' }}
           fingerprint: ${{ secrets.STAGING_SSH_FINGERPRINT }}
-          envs: STAGING_IMAGE,STAGING_COMPOSE,GHCR_TOKEN,GHCR_USER
+          envs: STAGING_IMAGE,STAGING_COMPOSE,STAGING_TELEGRAM_ALLOWED_USER_IDS,GHCR_TOKEN,GHCR_USER
           script: |
             set -eu
             umask 077
@@ -126,18 +136,24 @@ jobs:
             test "$(pwd -P)" = /srv/stal/staging/bot
             test -s .env.staging
             test ! -L .env.staging
+            test -n "${STAGING_TELEGRAM_ALLOWED_USER_IDS:-}"
             case "$STAGING_IMAGE" in ghcr.io/*@sha256:?*) ;; *) exit 1 ;; esac
             DOCKER_CONFIG=$(mktemp -d)
             export DOCKER_CONFIG
-            trap 'rm -f "$DOCKER_CONFIG/config.json" "$DOCKER_CONFIG/compose.yml"; rmdir "$DOCKER_CONFIG" || true' EXIT
+            next_env=$(mktemp .env.staging.XXXXXX)
+            trap 'rm -f "$next_env" "$DOCKER_CONFIG/config.json" "$DOCKER_CONFIG/compose.yml"; rmdir "$DOCKER_CONFIG" || true' EXIT
+            awk '!/^[[:space:]]*(export[[:space:]]+)?STAGING_TELEGRAM_ALLOWED_USER_IDS[[:space:]]*=/' .env.staging > "$next_env"
+            printf 'STAGING_TELEGRAM_ALLOWED_USER_IDS=%s\n' "$STAGING_TELEGRAM_ALLOWED_USER_IDS" >> "$next_env"
+            unset STAGING_TELEGRAM_ALLOWED_USER_IDS
             printf '%s' "$STAGING_COMPOSE" | base64 -d > "$DOCKER_CONFIG/compose.yml"
             compose() {
-              docker compose -p stal-staging-bot --env-file .env.staging -f "$DOCKER_CONFIG/compose.yml" "$@"
+              docker compose -p stal-staging-bot --env-file "$next_env" -f "$DOCKER_CONFIG/compose.yml" "$@"
             }
             compose config -q
             printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
             compose pull bot
             compose up -d --wait --wait-timeout 150 bot
+            mv -f "$next_env" .env.staging
             install -m 600 "$DOCKER_CONFIG/compose.yml" compose.staging.yml
             printf 'STAGING_IMAGE=%s\n' "$STAGING_IMAGE" > .release
 
