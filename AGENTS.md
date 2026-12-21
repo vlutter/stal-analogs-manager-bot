@@ -31,3 +31,5 @@ python bot.py
 Сборка и запуск в Docker — `docker build -t stal-analogs-manager-bot:local .`, затем `docker compose up -d` в сети `stal-analogs-storage`. Для [тестов](tests/test_bot.py) установи pytest отдельно, запусти `python -B -m pytest -q -p no:cacheprovider tests`. Линтер и форматтер не настроены. `compileall` проверяет синтаксис и создаёт байткод. Для проверки без записи см. [README](README.md#проверка-изменений).
 
 Проверь затронутые ветки по [сценариям](docs/dialogues.md#проверка-сценариев), затем `git diff --check` и `git status --short`. При изменении поведения или архитектуры обнови соответствующие документы и подсказки. Перечисли выполненные проверки и то, что осталось непроверенным. Push в `main` или `master` запускает [деплой](.github/workflows/deploy.yml).
+
+Для `develop` [workflow](.github/workflows/deploy.yml) использует отдельный [Compose стенда](compose.staging.yml) и `.env.staging` по [шаблону](staging.env.example). Push в `develop` обновляет staging. Не используйте рабочие токены или данные. При правках деплоя проверьте [изоляцию стенда](tests/test_staging.py) с Docker Compose и [инструкцию](DEPLOY.md).

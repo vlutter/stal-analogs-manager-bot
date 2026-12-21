@@ -1,5 +1,27 @@
 # Деплой Telegram-бота на Ubuntu 24.04 через Docker и GitHub Actions
 
+## Тестовый стенд из develop
+
+Оба тестовых сервиса работают от `stal-staging` через [Docker Rootless](https://docs.docker.com/engine/security/rootless/). Не добавляйте этого пользователя в группы `sudo` и `docker`. До первого запуска проверьте `uidmap`, `docker-ce-rootless-extras`, диапазоны `/etc/subuid` и `/etc/subgid` и включение linger для пользователя. Из SSH-сессии `stal-staging` запустите `dockerd-rootless-setuptool.sh install --force` один раз. Системный Docker оставьте включённым. В обоих репозиториях задайте `STAGING_SSH_USER=stal-staging`. Деплой проверяет личный сокет пользователя и режим rootless до входа в GHCR.
+
+Ветка `develop` запускает тесты, публикует образ с тегом `staging-<commit>` и обновляет только тестовый сервис по digest. PR в `develop` и `main` запускают тесты без публикации. При ручном запуске проверьте ветку. `main` и `master` по-прежнему разворачивают production с новой сборкой. На других ветках выполняются только тесты.
+
+1. Создайте на сервере каталог `/srv/stal/staging/bot` для пользователя деплоя и файл `.env.staging` с правами `600` по [пустому шаблону](staging.env.example). Используйте новый случайный `STAGING_API_TOKEN`, общий только для двух тестовых приложений. Не копируйте рабочий `.env`.
+2. Создайте отдельного бота STAL TEST через BotFather. Укажите его токен и числовые ID тестировщиков в `.env.staging`. Рабочий список пользователей не используется. Убедитесь, что тестовый storage уже создал сеть `stal-staging` и доступен по `http://api:8000`.
+3. В GitHub создайте окружение `staging` только для ветки `develop`. Секреты окружения — `STAGING_SSH_HOST`, `STAGING_SSH_USER`, `STAGING_SSH_KEY`, `STAGING_SSH_FINGERPRINT` (сверенный SHA256-отпечаток ключа сервера) и при необходимости `STAGING_SSH_PORT` (по умолчанию 22). Используйте отдельный ключ. Пользователю нужен доступ к каталогу и Docker Compose v2 с поддержкой `--wait`. Обычный доступ к Docker на общем сервере даёт управление и рабочими контейнерами. Допускайте к изменению workflow только доверенных разработчиков.
+4. После push в `develop` проверьте результат Actions. [Compose стенда](compose.staging.yml) использует сеть `stal-staging`, отдельные тома и проект `stal-staging-bot`. Нет опубликованных портов. После успешного запуска workflow сохраняет Compose и `.release` с адресом образа. Для проверки последнего успешного запуска на сервере выполните
+
+```bash
+cd /srv/stal/staging/bot
+unset DOCKER_CONTEXT
+export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+docker compose -p stal-staging-bot --env-file .env.staging --env-file .release -f compose.staging.yml ps
+```
+
+Проверка контейнера ожидает `status=ok` и `command_contract=2` на открытом `/health`. В тестовом чате отдельно проверьте `/start`, поиск, загрузку файла, отмену и разовое подтверждение. Полный вывод `docker compose config` содержит секреты. Для проверки конфигурации используйте `config -q`.
+
+## Production
+
 Схема такая же, как у `stal-analogs-storage`:
 
 1. GitHub Actions запускает pytest, затем собирает Docker image.

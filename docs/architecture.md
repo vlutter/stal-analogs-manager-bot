@@ -27,7 +27,7 @@
 
 Бот проверяет `command_contract=2` на `/health` перед каждой командой. Для защищённых запросов используется общий токен. Ключ `user_id` включает ID чата и пользователя. Сервер отвергает решение из другого диалога. В группе результат виден всем участникам.
 
-В storage проверь `run_command` и `reset_session` в `app/api/agent.py`, схемы в `app/schemas/agent.py`, выбор действия в `AgentCommandService.run` и `SessionService.stage` и `SessionService.decide`. Прикладной результат и история сохраняются сервером в SQLite, байты вложений — в S3-совместимом хранилище. Основные соответствия находятся в Google Sheets. Проект бота не вызывает OpenAI, Sheets и отдельные CRUD-маршруты напрямую.
+В storage проверь `run_command` и `reset_session` в `app/api/agent.py`, схемы в `app/schemas/agent.py`, выбор действия в `AgentCommandService.run` и `SessionService.stage` и `SessionService.decide`. Прикладной результат и история сохраняются сервером в SQLite, последнее вложение — на диске сервера до замены, `/new` или истечения сессии. Основные соответствия находятся в Google Sheets. Проект бота не вызывает OpenAI, Sheets и отдельные CRUD-маршруты напрямую.
 
 ## Ошибки и повторные попытки
 

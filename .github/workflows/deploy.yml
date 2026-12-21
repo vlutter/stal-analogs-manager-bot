@@ -5,6 +5,9 @@ on:
     branches:
       - main
       - master
+      - develop
+  pull_request:
+    branches: [develop, main]
   workflow_dispatch:
 
 permissions:
@@ -25,11 +28,13 @@ jobs:
       - run: python -m pytest -q tests
 
   docker:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop')
     needs: tests
     name: Build and push Docker image
     runs-on: ubuntu-24.04
     outputs:
       image: ${{ steps.image.outputs.image }}
+      staging_image: ${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,7 +44,12 @@ jobs:
         shell: bash
         run: |
           IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
-          echo "image=${IMAGE_NAME}:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF" = refs/heads/develop ]; then
+            echo "image=${IMAGE_NAME}:staging-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=${IMAGE_NAME}:latest" >> "$GITHUB_OUTPUT"
+            echo "image=${IMAGE_NAME}:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          fi
           echo "name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
@@ -53,17 +63,86 @@ jobs:
           password: ${{ github.token }}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           tags: |
-            ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
-            ${{ steps.image.outputs.name }}:latest
+            ${{ steps.image.outputs.image }}
+            ${{ steps.image.outputs.release }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  staging:
+    if: github.ref == 'refs/heads/develop' && github.event_name != 'pull_request'
+    needs: docker
+    environment: staging
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          persist-credentials: false
+      - name: Check staging target
+        id: target
+        env:
+          HOST_FINGERPRINT: ${{ secrets.STAGING_SSH_FINGERPRINT }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -n "$HOST_FINGERPRINT"
+          echo "compose=$(base64 -w0 compose.staging.yml)" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy staging bot
+        uses: appleboy/ssh-action@v1.2.2
+        env:
+          STAGING_IMAGE: ${{ needs.docker.outputs.staging_image }}
+          STAGING_COMPOSE: ${{ steps.target.outputs.compose }}
+          GHCR_TOKEN: ${{ github.token }}
+          GHCR_USER: ${{ github.actor }}
+        with:
+          host: ${{ secrets.STAGING_SSH_HOST }}
+          username: ${{ secrets.STAGING_SSH_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          port: ${{ secrets.STAGING_SSH_PORT || '22' }}
+          fingerprint: ${{ secrets.STAGING_SSH_FINGERPRINT }}
+          envs: STAGING_IMAGE,STAGING_COMPOSE,GHCR_TOKEN,GHCR_USER
+          script: |
+            set -eu
+            umask 077
+            test "$(id -un)" = stal-staging
+            unset DOCKER_CONTEXT
+            export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+            test -S "/run/user/$(id -u)/docker.sock"
+            docker info --format '{{json .SecurityOptions}}' | grep -q '"name=rootless"'
+            cd /srv/stal/staging/bot
+            test "$(pwd -P)" = /srv/stal/staging/bot
+            test -s .env.staging
+            test ! -L .env.staging
+            case "$STAGING_IMAGE" in ghcr.io/*@sha256:?*) ;; *) exit 1 ;; esac
+            DOCKER_CONFIG=$(mktemp -d)
+            export DOCKER_CONFIG
+            trap 'rm -f "$DOCKER_CONFIG/config.json" "$DOCKER_CONFIG/compose.yml"; rmdir "$DOCKER_CONFIG" || true' EXIT
+            printf '%s' "$STAGING_COMPOSE" | base64 -d > "$DOCKER_CONFIG/compose.yml"
+            compose() {
+              docker compose -p stal-staging-bot --env-file .env.staging -f "$DOCKER_CONFIG/compose.yml" "$@"
+            }
+            compose config -q
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            compose pull bot
+            compose up -d --wait --wait-timeout 150 bot
+            install -m 600 "$DOCKER_CONFIG/compose.yml" compose.staging.yml
+            printf 'STAGING_IMAGE=%s\n' "$STAGING_IMAGE" > .release
+
   deploy:
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
     name: Deploy to Ubuntu server
     runs-on: ubuntu-24.04
     needs: docker

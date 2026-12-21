@@ -1,0 +1,35 @@
+name: stal-staging-bot
+
+services:
+  bot:
+    image: ${STAGING_IMAGE:?Set STAGING_IMAGE}
+    restart: unless-stopped
+    environment:
+      API_TOKEN: ${STAGING_API_TOKEN:?Missing staging API token}
+      TELEGRAM_BOT_TOKEN: ${STAGING_TELEGRAM_BOT_TOKEN:?Missing test bot token}
+      TELEGRAM_ALLOWED_USER_IDS: ${STAGING_TELEGRAM_ALLOWED_USER_IDS:?Missing tester IDs}
+      API_BASE_URL: http://api:8000
+    volumes:
+      - bot_logs:/app/logs
+    networks: [staging]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import json, sys, urllib.request;
+          h = json.load(urllib.request.urlopen('http://api:8000/health', timeout=5));
+          sys.exit(h.get('status') != 'ok' or h.get('command_contract') != 2)
+      interval: 15s
+      timeout: 10s
+      start_period: 20s
+      retries: 5
+
+networks:
+  staging:
+    name: stal-staging
+    external: true
+
+volumes:
+  bot_logs:
