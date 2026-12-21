@@ -12,10 +12,10 @@ Telegram-клиент `stal-analogs-storage`. Поиск возвращает в
 - Глубокий поиск по файлу через уже сохранённые артикулы в базе
 - Изменения «Было → Станет» с кнопками. Длинные предложения приходят в XLSX.
 - Сброс контекста диалога командой `/new` (`POST /agent/session/reset`)
-- Inline-обучалка (`/help`) с разделами по сценариям
+- Разговорная справка через /help и вопросы в свободной форме, уведомления о ходе работы
 - Whitelist Telegram user_id — доступ только разрешённым пользователям
 
-Историей, вложениями и активным предпросмотром управляет backend. В памяти бота остаётся состояние меню или справки.
+Историей, вложениями и активным предпросмотром управляет storage.
 
 ## Версии
 
@@ -68,97 +68,20 @@ Compose подключается к внешней docker-сети `stal-analogs
 
 ## Архитектура
 
-Бот не содержит бизнес-логики маппингов — только transport/UI и HTTP-клиент к API.
+[build_application](bot/application.py) регистрирует проверку доступа, логирование и обработчики. В каждом диалоге запросы выполняются по очереди, включая скачивание вложения и отправку ответа. Войти в диалог можно текстом или файлом сразу после запуска.
 
-```text
-Telegram update
-      │
-      ▼
-enforce_whitelist (group -2)
-      │
-      ▼
-log_incoming_update (сообщения, group -1)
-      │
-      ▼
-ConversationHandler
-  ├─ /start, /help, help:* → локальная навигация
-  ├─ /new → POST /agent/session/reset
-  └─ текст и файлы → menu_agent_command
-      │
-      ▼
-ApiClient.command()  ──►  POST /agent/command  (stal-analogs-storage)
-      │
-      ▼
-Ответ или предпросмотр → кнопки → POST /agent/decision
-```
-
-### Уровни
-
-- **Transport/UI**: хендлеры Telegram, клавиатуры, форматирование ответов
-- **Application wiring**: `build_application()`, `ConversationHandler`, whitelist, логирование
-- **Infrastructure**: `ApiClient`, настройки (`pydantic-settings`), retry для Telegram API
-
-### Карта файлов
-
-```text
-stal-analogs-manager-bot/
-├─ bot.py                      # совместимый entrypoint; делегирует запуск в bot/main.py
-├─ api_client.py               # async HTTP-клиент: /health, /agent/command, /agent/session/reset, /agent/decision
-├─ config.py                   # настройки из env (токены, whitelist, таймауты)
-├─ Dockerfile
-├─ docker-compose.yml
-├─ bot/
-│  ├─ main.py                  # polling entrypoint
-│  ├─ application.py           # build_application(), ConversationHandler, маршрутизация
-│  ├─ constants.py             # кнопки обучалки и ID состояний
-│  ├─ keyboards.py             # inline-клавиатура /help
-│  ├─ logging_setup.py         # консоль + ротационный logs/bot.log
-│  ├─ runner.py                # BotRunner для программного старта/остановки
-│  ├─ handlers/
-│  │  ├─ common.py             # /start, /help, fallback, post_init (set_my_commands), лог апдейтов
-│  │  ├─ agent_command.py      # текст и файлы → фоновый вызов /agent/command
-│  │  ├─ session.py            # /new → сброс сессии на backend
-│  │  └─ ingest.py             # предпросмотр ingest и генерация XLSX
-│  └─ services/
-│     ├─ access.py             # whitelist по TELEGRAM_ALLOWED_USER_IDS
-│     ├─ context.py            # доступ к ApiClient из bot_data
-│     ├─ errors.py             # единый ответ при ApiError
-│     ├─ telegram_markup.py    # отправка форматированных сообщений
-│     ├─ telegram_retry.py     # retry при сбоях Telegram API
-│     ├─ text_formatters.py    # приветствие, help, форматирование ответов агента
-│     └─ parsing.py            # parse_list(), unique_keep_order()
-└─ logs/
-   └─ bot.log
-```
-
-## Как проходит запрос
-
-1. `bot.py` передаёт управление в `bot/main.py`.
-2. `build_application()` создаёт `Application`, кладёт `ApiClient` в `bot_data`, регистрирует whitelist и `ConversationHandler`.
-3. После `/start`, `/help` или `/new` текст или файл попадает в `menu_agent_command`. Бот скачивает вложение при его наличии и отправляет «Думаю...». Вызов `ApiClient.command()` выполняется в фоне через `create_task`. Результат приходит отдельным сообщением.
-4. Для обычного и глубокого извлечения бот показывает предпросмотр аналогов и моделей техники. Правки идут через `/agent/command`, решения по кнопкам — через `/agent/decision`.
-
-## Навигация по коду
-
-| Задача | Файл |
+| Событие | Обработка |
 | --- | --- |
-| Whitelist и отказ в доступе | [enforce_whitelist](bot/services/access.py) |
-| Команды `/start`, `/help`, регистрация меню бота | [start, help_command, post_init](bot/handlers/common.py) |
-| Обработка текста и файлов | [menu_agent_command](bot/handlers/agent_command.py) |
-| Сброс сессии `/new` | [cmd_new](bot/handlers/session.py) |
-| Предпросмотр ingest и XLSX | [show_preview](bot/handlers/ingest.py) |
-| Тексты обучалки | [text_formatters.py](bot/services/text_formatters.py), [keyboards.py](bot/keyboards.py) |
-| HTTP-контракт с backend | [ApiClient](api_client.py) |
-| Новое состояние или маршрут | [application.py](bot/application.py), [constants.py](bot/constants.py) |
+| Текст, файл, фото, /start, /help | [menu_agent_command](bot/handlers/agent_command.py) передаёт запрос в POST /agent/command. Инструкции и справка живут в storage. |
+| Предпросмотр | После пояснения агента [show_preview](bot/handlers/ingest.py) показывает точные данные текстом или в XLSX и [кнопки решения](bot/keyboards.py). |
+| Решение | [decision_callback](bot/handlers/agent_command.py) отправляет ID и решение в POST /agent/decision. |
+| /new | [cmd_new](bot/handlers/session.py) вызывает POST /agent/session/reset. |
 
-## Как добавить новую функцию
+[ApiClient](api_client.py) запрашивает SSE для команд и решений. Этапы приходят отдельными сообщениями. Старый API контракта 2 может ответить JSON без этапов. Обрыв потока не означает отмены операции. Сначала обновляйте storage, затем бота.
 
-1. Если нужен новый endpoint — добавьте метод в `api_client.py`.
-2. Обработайте новый тип ответа в `agent_command.py` или `text_formatters.py`.
-3. При необходимости расширьте обучалку в `text_formatters.py` / `keyboards.py`.
-4. Проверьте поток на подменах или в тестовом Telegram-боте с изолированным API.
+### Как добавить новую функцию
 
-Большинство пользовательских сценариев добавляются на стороне backend-агента; изменения в боте нужны, когда меняется формат ответа или UI (новый тип вложения, особое форматирование).
+Добавьте инструмент, подсказки и этапы в storage. При изменении контракта проверьте HTTP-клиент, обработчики и [тесты](tests/test_bot.py). Команды публикует [post_init](bot/handlers/common.py).
 
 ## Логи и диагностика
 

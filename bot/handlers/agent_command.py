@@ -1,19 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+import html
 import logging
+from contextlib import asynccontextmanager, suppress
 
 from telegram import Message, Update
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from api_client import ApiError
-from bot.constants import STATE_MENU
+from api_client import ApiError, Progress
 from bot.handlers.ingest import show_preview
 from bot.services.access import dialogue_id
 from bot.services.context import get_api
 from bot.services.errors import reply_api_error
 from bot.services.telegram_markup import send_formatted_reply
 from bot.services.telegram_retry import safe_reply_text
-from bot.services.text_formatters import format_agent_command_response
 
 logger = logging.getLogger(__name__)
 
@@ -37,53 +39,57 @@ async def download_command_file(update: Update, context: ContextTypes.DEFAULT_TY
     return None
 
 
-async def process_agent_command_in_background(
-    message: Message,
-    context: ContextTypes.DEFAULT_TYPE,
-    command_text: str,
-    attached_file: tuple[str, bytes] | None,
-    user_id: str,
-) -> None:
-    """Выполняет долгую agent-команду и отправляет результат отдельным сообщением."""
-    api = get_api(context)
-    try:
-        if attached_file:
-            filename, file_bytes = attached_file
-            result = await api.command(
-                command_text, user_id=user_id, filename=filename, file_bytes=file_bytes,
-            )
-        else:
-            result = await api.command(command_text, user_id=user_id)
-    except ApiError as exc:
-        await reply_api_error(message, exc)
-        return
-    except Exception:
-        logger.exception("Unexpected error while processing agent command in background")
-        await safe_reply_text(
-            message,
-            "Не удалось обработать запрос из-за внутренней ошибки. Попробуйте позже.",
-        )
-        return
+def progress_sender(message: Message) -> Progress:
+    async def send(text: str) -> None:
+        try:
+            await safe_reply_text(message, f"<i>{html.escape(text)}</i>", parse_mode="HTML")
+        except Exception:
+            logger.warning("Не удалось отправить уведомление об этапе")
 
-    await send_agent_command_result(message, result)
+    return send
+
+
+@asynccontextmanager
+async def typing(message: Message):
+    async def repeat() -> None:
+        while True:
+            try:
+                await message.get_bot().send_chat_action(chat_id=message.chat_id, action="typing")
+            except Exception:
+                logger.debug("Индикатор набора недоступен")
+            await asyncio.sleep(4)
+
+    task = asyncio.create_task(repeat())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 async def send_agent_command_result(message: Message, result: dict) -> None:
     payload = result.get("result") or {}
-    if payload.get("preview_id") and payload.get("changes"):
-        await show_preview(message, payload)
-        return
-    text = format_agent_command_response(result)
+    text = result.get("message") or ""
     for pos in range(0, len(text), 2000):
         await send_formatted_reply(message, text[pos:pos + 2000])
+    if payload.get("preview_id") and payload.get("changes"):
+        await show_preview(message, payload)
 
 
 async def decision_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
+    try:
+        await query.answer()
+    except BadRequest:
+        # A long preceding operation can outlive Telegram's callback notification.
+        logger.info("Не удалось подтвердить получение нажатия")
     _, action, preview_id = query.data.split(":")
     try:
-        result = await get_api(context).decide(dialogue_id(update), preview_id, action == "yes")
+        async with typing(query.message):
+            result = await get_api(context).decide(
+                dialogue_id(update), preview_id, action == "yes", on_progress=progress_sender(query.message),
+            )
     except ApiError as exc:
         await reply_api_error(query.message, exc)
         return
@@ -95,35 +101,32 @@ async def decision_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await query.edit_message_reply_markup(reply_markup=None)
 
 
-async def menu_agent_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Выполняет произвольную команду пользователя из главного меню через API."""
+async def menu_agent_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
-    if message is None:
-        return STATE_MENU
-
-    user = update.effective_user
-    if user is None:
-        await safe_reply_text(
-            message,
-            "Не удалось определить пользователя. Попробуйте перезапустить бота командой /start.",
-        )
-        return STATE_MENU
-
-    command_text = (message.text or message.caption or "").strip()
-    attached_file = await download_command_file(update, context)
-    if not command_text and not attached_file:
-        await safe_reply_text(
-            message,
-            "Напишите, что нужно сделать.",
-        )
-        return STATE_MENU
-
-    await safe_reply_text(message, "Думаю...")
-    context.application.create_task(
-        process_agent_command_in_background(
-            message, context, command_text, attached_file, user_id=dialogue_id(update),
-        ),
-        update=update,
-    )
-    return STATE_MENU
-
+    if message is None or update.effective_user is None:
+        return
+    text = (message.text or message.caption or "").strip()
+    if message.text and text.startswith("/"):
+        token, *arguments = text.split(maxsplit=1)
+        command = token.split("@")[0].lower()
+        if command in {"/start", "/help"}:
+            text = " ".join([command, *arguments])
+            if command == "/start":
+                context.user_data.clear()
+    progress = progress_sender(message)
+    try:
+        async with typing(message):
+            if message.document or message.photo:
+                await progress("📥 Загружаю файл из Telegram…")
+            attached = await download_command_file(update, context)
+            filename, content = attached or (None, None)
+            result = await get_api(context).command(
+                text, user_id=dialogue_id(update), filename=filename, file_bytes=content,
+                on_progress=progress,
+            )
+        await send_agent_command_result(message, result)
+    except ApiError as exc:
+        await reply_api_error(message, exc)
+    except Exception as exc:
+        logger.error("Ошибка обработки сообщения: %s", type(exc).__name__)
+        await safe_reply_text(message, "Не удалось обработать запрос или отправить результат. Попробуйте позже.")
